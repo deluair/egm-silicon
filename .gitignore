@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+baselines/c/egm_c
+*.dSYM/
+.DS_Store

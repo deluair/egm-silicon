@@ -1,0 +1,106 @@
+{
+  "schema_version": "1.0",
+  "data_provenance": "PUBLISHED_THEORETICAL_CALIBRATION",
+  "disclaimer": "Explicitly labeled published theoretical macroeconomic calibration from Aiyagari (1994, QJE), Carroll (2006, Economics Letters), Young (2010, JEDC), and Rouwenhorst (1995). Contains NO mock empirical survey microdata and makes NO fabricated empirical claims.",
+  "calibration": {
+    "model": "Aiyagari (1994) Incomplete-Markets Heterogeneous-Agent General Equilibrium",
+    "preferences": "CRRA u(c) = (c^(1 - gamma) - 1) / (1 - gamma)",
+    "production": "Cobb-Douglas Y = K^alpha * L^(1 - alpha)",
+    "beta": 0.96,
+    "gamma_baseline": 2.0,
+    "alpha": 0.36,
+    "delta": 0.08,
+    "a_min_baseline": 0.0,
+    "a_max": 120.0,
+    "n_a": 400,
+    "asset_grid_type": "Carroll (2006) double-exponential grid",
+    "n_z": 7,
+    "earnings_process": {
+      "discretization": "Rouwenhorst (1995) exact AR(1) Markov chain",
+      "rho": 0.9,
+      "sigma_unconditional": 0.2,
+      "sigma_innovation": 0.08717797887081347,
+      "z_grid": [
+        0.6005701855578994,
+        0.7071047593623506,
+        0.8325373998518019,
+        0.9802204170949662,
+        1.154100784254095,
+        1.3588256243053485,
+        1.5998664089481314
+      ],
+      "pi_stationary": [
+        0.015625,
+        0.09375,
+        0.234375,
+        0.3125,
+        0.234375,
+        0.09375,
+        0.015625
+      ],
+      "aggregate_labor_L": 1.0
+    },
+    "parameter_sweep_25": {
+      "gammas": [
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        5.0
+      ],
+      "a_mins": [
+        0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0
+      ],
+      "n_economies": 25
+    },
+    "tolerances": {
+      "tol_egm_sup_norm": 1e-11,
+      "tol_dist_sup_norm": 1e-12,
+      "tol_ge_bracket": 1e-12
+    }
+  },
+  "citations": [
+    {
+      "key": "Aiyagari1994",
+      "citation": "Aiyagari, S. Rao (1994). Uninsured Idiosyncratic Risk and Aggregate Saving. Quarterly Journal of Economics, 109(3), 659-684.",
+      "url": "https://doi.org/10.2307/2118417"
+    },
+    {
+      "key": "Carroll2006",
+      "citation": "Carroll, Christopher D. (2006). The method of endogenous gridpoints for solving dynamic stochastic optimization problems. Economics Letters, 91(3), 312-320.",
+      "url": "https://doi.org/10.1016/j.econlet.2005.09.013"
+    },
+    {
+      "key": "Young2010",
+      "citation": "Young, Eric R. (2010). Solving the incomplete markets model with aggregate uncertainty using the Krusell-Smith algorithm and non-stochastic simulations. Journal of Economic Dynamics and Control, 34(1), 36-41.",
+      "url": "https://doi.org/10.1016/j.jedc.2008.11.010"
+    },
+    {
+      "key": "Rouwenhorst1995",
+      "citation": "Rouwenhorst, K. Geert (1995). Asset pricing implications of equilibrium business cycle models. In T. F. Cooley (Ed.), Frontiers of Business Cycle Research, 294-330. Princeton University Press.",
+      "url": "https://doi.org/10.1515/9780691218052-014"
+    }
+  ],
+  "artifacts": {
+    "egm_baseline": {
+      "file": "data/egm_baseline.bin",
+      "bytes": 3896,
+      "sha256": "0b42a4fc02572e3949e1631974f0a66f7c4634393c70c3bc83f77b7ae50c26ff",
+      "n_econ": 1,
+      "n_a": 400,
+      "n_z": 7
+    },
+    "egm_sweep25": {
+      "file": "data/egm_sweep25.bin",
+      "bytes": 83000,
+      "sha256": "610e873255e4e8cce94b6c0cea66beedc4fc420ce1c3150e576e5b664e783bbc",
+      "n_econ": 25,
+      "n_a": 400,
+      "n_z": 7
+    }
+  }
+}
