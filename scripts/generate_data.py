@@ -55,7 +55,7 @@ def rouwenhorst(n: int, rho: float, sigma_uncond: float) -> tuple[np.ndarray, np
 
 
 def double_exponential_grid(a_min: float, a_max: float, n_a: int) -> np.ndarray:
-    """Carroll (2006) double-exponential asset grid concentrating points near a_min."""
+    """Double-exponential asset grid concentrating gridpoints near a_min (inspired by Carroll 2006)."""
     u_max = np.log(np.log(a_max - a_min + 1.0) + 1.0)
     u = np.linspace(0.0, u_max, n_a, dtype=np.float64)
     grid = a_min + np.exp(np.exp(u) - 1.0) - 1.0
@@ -130,8 +130,9 @@ def write_egm_binary(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     raw = bytes(buf)
     out_path.write_bytes(raw)
+    rel_name = str(out_path.relative_to(ROOT)) if out_path.is_relative_to(ROOT) else str(out_path)
     return {
-        "file": str(out_path.relative_to(ROOT)),
+        "file": rel_name,
         "bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
         "n_econ": n_econ,
@@ -214,8 +215,34 @@ def main() -> None:
         ),
         "calibration": {
             "model": "Aiyagari (1994) Incomplete-Markets Heterogeneous-Agent General Equilibrium",
-            "preferences": "CRRA u(c) = (c^(1 - gamma) - 1) / (1 - gamma)",
+            "preferences": (
+                "CRRA u(c) = (c^(1 - gamma) - 1) / (1 - gamma) for gamma != 1; "
+                "logarithmic limit u(c) = ln(c) for gamma = 1"
+            ),
             "production": "Cobb-Douglas Y = K^alpha * L^(1 - alpha)",
+            "aiyagari_1994_table_ii_core": {
+                "beta": beta,
+                "alpha": alpha,
+                "delta": delta,
+                "rho": rho,
+                "sigma_unconditional": sigma_uncond,
+                "a_min": 0.0,
+                "published_gammas": [1.0, 3.0, 5.0],
+                "published_discretization": "7-state Tauchen-type Markov approximation",
+                "published_r_star_pct": {"gamma_1": 3.9305, "gamma_3": 3.2903, "gamma_5": 2.5260},
+            },
+            "repository_numerical_choices_and_extensions": {
+                "earnings_discretization": (
+                    "Rouwenhorst (1995) 7-state exact AR(1) Markov chain "
+                    "(differs from Aiyagari 1994's 7-state Tauchen chain, shifting r* by +0.08 to +0.52 pp)"
+                ),
+                "gamma_baseline": 2.0,
+                "gamma_extensions_added": [1.5, 2.0],
+                "a_min_sweep_extension": a_mins,
+                "asset_grid_type": "Double-exponential grid on [a_min, 120.0] concentrating points near a_min",
+                "a_max": a_max,
+                "n_a": n_a,
+            },
             "beta": beta,
             "gamma_baseline": 2.0,
             "alpha": alpha,
@@ -223,7 +250,6 @@ def main() -> None:
             "a_min_baseline": 0.0,
             "a_max": a_max,
             "n_a": n_a,
-            "asset_grid_type": "Carroll (2006) double-exponential grid",
             "n_z": n_z,
             "earnings_process": {
                 "discretization": "Rouwenhorst (1995) exact AR(1) Markov chain",

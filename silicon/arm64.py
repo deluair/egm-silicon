@@ -185,6 +185,14 @@ class Arm64Asm:
     def subs(self, rd: int, rn: int, rm: int) -> None:
         self.emit(0xEB000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
 
+    def adds(self, rd: int, rn: int, rm: int) -> None:
+        """ADDS Xd, Xn, Xm (64-bit add setting flags; C=1 on unsigned overflow)."""
+        self.emit(0xAB000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def umulh(self, rd: int, rn: int, rm: int) -> None:
+        """UMULH Xd, Xn, Xm (upper 64 bits of unsigned 64x64 multiply; != 0 on overflow)."""
+        self.emit(0x9BC07C00 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
     def cmp(self, rn: int, rm: int) -> None:
         self.subs(XZR, rn, rm)
 
@@ -865,8 +873,16 @@ class Arm64Asm:
         """FMINNM Vd.2D, Vn.2D, Vm.2D."""
         self.emit(0x4EE0C400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
+    def fmax_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FMAX Vd.2D, Vn.2D, Vm.2D (IEEE-754 NaN-propagating 2-wide FP64 max)."""
+        self.emit(0x4E60F400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmin_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FMIN Vd.2D, Vn.2D, Vm.2D (IEEE-754 NaN-propagating 2-wide FP64 min)."""
+        self.emit(0x4EE0F400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
     def fmaxp_d(self, dd: int, vn: int) -> None:
-        """FMAXP Dd, Vn.2D (pairwise horizontal max of 2 FP64 SIMD lanes -> scalar Dd)."""
+        """FMAXP Dd, Vn.2D (NaN-propagating pairwise horizontal max of 2 FP64 SIMD lanes -> scalar Dd)."""
         self.emit(0x7E70F800 | (_check_reg(vn) << 5) | _check_reg(dd))
 
     def fmaxnm_d(self, dd: int, dn: int, dm: int) -> None:
@@ -876,6 +892,14 @@ class Arm64Asm:
     def fminnm_d(self, dd: int, dn: int, dm: int) -> None:
         """FMINNM Dd, Dn, Dm."""
         self.emit(0x1E607800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fmax_d(self, dd: int, dn: int, dm: int) -> None:
+        """FMAX Dd, Dn, Dm (IEEE-754 NaN-propagating scalar FP64 max)."""
+        self.emit(0x1E604800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fmin_d(self, dd: int, dn: int, dm: int) -> None:
+        """FMIN Dd, Dn, Dm (IEEE-754 NaN-propagating scalar FP64 min)."""
+        self.emit(0x1E605800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
 
     def fcsel_d(self, dd: int, dn: int, dm: int, cond: str) -> None:
         """FCSEL Dd, Dn, Dm, cond."""
@@ -911,6 +935,10 @@ class Arm64Asm:
     def fcmge_2d(self, vd: int, vn: int, vm: int) -> None:
         """FCMGE Vd.2D, Vn.2D, Vm.2D (2-wide FP64 >= mask)."""
         self.emit(0x6E60E400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fcmeq_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FCMEQ Vd.2D, Vn.2D, Vm.2D (2-wide FP64 == mask)."""
+        self.emit(0x4E60E400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def bsl_16b(self, vd: int, vn: int, vm: int) -> None:
         """BSL Vd.16B, Vn.16B, Vm.16B (bitwise select: Vd = (Vd & Vn) | (~Vd & Vm))."""

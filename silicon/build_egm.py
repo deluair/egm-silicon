@@ -97,14 +97,20 @@ ST_TSTART = 440
 ST_TEND = 448
 ST_CNTFRQ = 456
 
-# Summary stats (economy result record = 18 * 8 = 144 bytes)
-RES_STRIDE = 144
+# Summary stats (economy result record = 20 * 8 = 160 bytes)
+RES_STRIDE = 160
 
 # Economy 0 policy snapshot pointers (for optional file dump after compute timing)
 ST_SNAP_C = 464
 ST_SNAP_AP = 472
 ST_SNAP_D = 480
 ST_SNAP_MPC = 488
+
+# Convergence status flags & non-converged intermediate eval counter
+ST_EGM_CONV = 496
+ST_DIST_CONV = 504
+ST_GE_CONV = 512
+ST_NONCONV_EVALS = 520
 
 MAGIC = 0x31304C49534D4745  # "EGMSIL01"
 
@@ -121,6 +127,7 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
     asm.add_f64_const("k_p90", 0.90)
     asm.add_f64_const("k_p99", 0.99)
     asm.add_f64_const("k_eps2", 2.0 * 2.220446049250313e-16)
+    asm.add_f64_const("k_constr_eps", 1e-12)
     asm.add_f64_const("k_10", 10.0)
     asm.add_f64_const("k_1e8", 1e8)
     asm.add_f64_const("k_1e_8", 1e-8)
@@ -165,10 +172,24 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
         asm.add_f64x2_const(f"v_exp_c{n}", 1.0 / math.factorial(n))
 
 
-def emit_pow_2d_subroutine(asm: Arm64Asm) -> None:
-    """128-bit NEON 2D FP64 pow: v0.2d = v0.2d ** v1.2d (for x > 0).
+def emit_assert_finite_d0_subroutine(asm: Arm64Asm) -> None:
+    """Exit with code 6 if d0 is NaN or +/-Inf. Leaf routine; clobbers x16 only."""
+    asm.label("_assert_finite_d0")
+    asm.fmov_x_d(16, 0)
+    asm.ubfx(16, 16, 52, 11)  # 11-bit IEEE-754 exponent [62:52]
+    asm.cmp_imm(16, 0x7FF)
+    asm.b_cond("ne", "_af_d0_ok")
+    emit_exit(asm, 6)
+    asm.label("_af_d0_ok")
+    asm.ret()
 
-    Exact to < 2 ULP (< 4e-16) via branchless range-reduced log_2d + exp_2d.
+
+def emit_pow_2d_subroutine(asm: Arm64Asm) -> None:
+    """128-bit NEON 2D FP64 pow: v0.2d = v0.2d ** v1.2d (for finite x > 0).
+
+    Accurate to <= 19 ULP (< 3e-15 rel) across Aiyagari policy range c in [0.5, 25], gamma in [1, 5]
+    and <= 30 ULP (< 5e-15 rel) on wide range c in [0.1, 200]
+    via branchless Cody-Waite range-reduced log_2d + exp_2d (exponent clamped to [-700, 700]).
     Preserves v1.2d, v8..v15, and ALL GP registers x0..x28. Clobbers v0, v2..v7, v16..v20.
     """
     asm.label("_pow_2d")
@@ -222,12 +243,12 @@ def emit_pow_2d_subroutine(asm: Arm64Asm) -> None:
     asm.fmla_2d(5, 4, 16)
     asm.fmla_2d(5, 4, 17)
 
-    # ---- Stage 2: y = p * ln(x), clamped to [-700, 700] ----
+    # ---- Stage 2: y = p * ln(x), clamped to [-700, 700] (NaN-propagating) ----
     asm.fmul_2d(0, 5, 1)
     asm.ldr_q_lit(16, "v_clamp_lo")
     asm.ldr_q_lit(17, "v_clamp_hi")
-    asm.fmaxnm_2d(0, 0, 16)
-    asm.fminnm_2d(0, 0, 17)
+    asm.fmax_2d(0, 0, 16)
+    asm.fmin_2d(0, 0, 17)
 
     # ---- Stage 3: v0 = exp_2d(v0) ----
     asm.ldr_q_lit(16, "v_inv_ln2")
@@ -272,28 +293,60 @@ def emit_pow_f64_subroutine(asm: Arm64Asm) -> None:
 
 
 def emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
-    """Print scalar D0 in exact 17-significant-digit scientific format `[-]d.dddddddddddddddd e±dd`.
+    """Print scalar D0 in 17-significant-digit scientific format `[-]d.dddddddddddddddd e±dd`.
 
+    Explicitly guards NaN, +Inf, and -Inf before decimal normalization so it ALWAYS terminates.
     Zero libc, zero snprintf. Direct XNU SYS_write.
     Preserves x19..x28, FP, LR. Clobbers x0..x16, d0..d5.
     """
     asm.add_rodata("_pf17_zero_str", b"0.0000000000000000e+00", align=4)
+    asm.add_rodata("_pf17_nan_str", b"nan", align=4)
+    asm.add_rodata("_pf17_inf_str", b"inf", align=4)
+    asm.add_rodata("_pf17_ninf_str", b"-inf", align=4)
 
     asm.label("_print_f64_17")
     asm.stp_pre(FP, LR, SP, -16)
     asm.sub_imm(SP, SP, 64)
 
-    # Exact zero check
-    asm.fcmp_d_zero(0)
-    asm.b_cond("ne", "_pf17_nonzero")
+    # Guard NaN / +/-Inf / exact +/-0.0 directly on IEEE-754 bits before any fp scaling loop
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(10, 9, 0, 63)  # abs_bits = bits & 0x7FFFFFFFFFFFFFFF
+    asm.movz(11, 0x7FF0, shift=48)  # 0x7FF0_0000_0000_0000
+    asm.cmp(10, 11)
+    asm.b_cond("lo", "_pf17_finite")
+    asm.b_cond("hi", "_pf17_is_nan")
+    # abs_bits == 0x7FF0_0000_0000_0000 -> +/-Inf
+    asm.tbnz(9, 63, "_pf17_is_ninf")
     asm.movz(0, 1)
-    asm.adr(1, "_pf17_zero_str")
-    asm.movz(2, 22)
+    asm.adr(1, "_pf17_inf_str")
+    asm.movz(2, 3)
+    asm.b("_pf17_emit_special")
+
+    asm.label("_pf17_is_ninf")
+    asm.movz(0, 1)
+    asm.adr(1, "_pf17_ninf_str")
+    asm.movz(2, 4)
+    asm.b("_pf17_emit_special")
+
+    asm.label("_pf17_is_nan")
+    asm.movz(0, 1)
+    asm.adr(1, "_pf17_nan_str")
+    asm.movz(2, 3)
+
+    asm.label("_pf17_emit_special")
     asm.movz(16, SYS_WRITE)
     asm.svc(0x80)
     asm.add_imm(SP, SP, 64)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
+
+    asm.label("_pf17_finite")
+    # Exact zero check (+/-0.0)
+    asm.cbnz(10, "_pf17_nonzero")
+    asm.movz(0, 1)
+    asm.adr(1, "_pf17_zero_str")
+    asm.movz(2, 22)
+    asm.b("_pf17_emit_special")
 
     asm.label("_pf17_nonzero")
     # Track sign in x9 (0 or 1), take |d0|
@@ -498,7 +551,7 @@ def emit_solve_egm_subroutine(asm: Arm64Asm) -> None:
     asm.fsub_2d(0, 0, 25)  # a - a_min
     asm.orr_v16b(1, 27, 27)  # wz
     asm.fmla_2d(1, 0, 24)  # wz + r * (a - a_min)
-    asm.fmaxnm_2d(1, 1, 28)  # max(0.05*wz, ...)
+    asm.fmax_2d(1, 1, 28)  # max(0.05*wz, ...) (NaN-propagating)
     asm.str_q_post(1, 1, 16)
     asm.subs_imm(2, 2, 1)
     asm.b_cond("ne", "_egm_init_i")
@@ -783,20 +836,32 @@ def emit_solve_egm_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_q_post(1, 1, 16)
     asm.fsub_2d(0, 1, 0)
     asm.fabs_2d(0, 0)
-    asm.fmaxnm_2d(2, 2, 0)
+    asm.fmax_2d(2, 2, 0)  # NaN-propagating sup-norm!
     asm.subs_imm(2, 2, 1)
     asm.b_cond("ne", "_egm_diff_loop")
 
-    asm.fmaxp_d(0, 2)  # d0 = sup_norm(c_new - c)
-    asm.fcmp_d(0, 15)  # compare against tol_egm
-    asm.b_cond("lt", "_egm_converged")
+    asm.fmaxp_d(0, 2)  # d0 = sup_norm(c_new - c) (NaN-propagating)
+    asm.bl("_assert_finite_d0")  # exit(6) immediately if NaN or +/-Inf!
+    asm.fcmp_d(0, 15)  # compare finite diff against tol_egm
+    asm.b_cond("mi", "_egm_converged")
     asm.ldr(3, S, ST_MAX_EGM)
     asm.cmp(26, 3)
     asm.b_cond("lo", "_egm_iter_loop")
 
-    asm.label("_egm_converged")
+    # Iteration cap exhausted without convergence: record flag + increment counter
+    asm.movz(3, 0)
+    asm.str(3, S, ST_EGM_CONV)
+    asm.ldr(3, S, ST_NONCONV_EVALS)
+    asm.add_imm(3, 3, 1)
+    asm.str(3, S, ST_NONCONV_EVALS)
+    asm.b("_egm_step_e")
 
-    # ---- Step E: Compute clipped savings policy a'[j, i] = clip((1+r)*a[i] + w*z[j] - c[j, i], a_min, a_max) ----
+    asm.label("_egm_converged")
+    asm.movz(3, 1)
+    asm.str(3, S, ST_EGM_CONV)
+
+    asm.label("_egm_step_e")
+    # ---- Step E: Clipped savings a' = clip(cash - c, a_min, a_max) & budget reconciliation c = cash - a' ----
     asm.dup_2d_elem0(24, 10)  # v24 = (1+r, 1+r)
     asm.dup_2d_elem0(25, 13)  # v25 = (a_min, a_min)
     asm.dup_2d_elem0(26, 14)  # v26 = (a_max, a_max)
@@ -816,12 +881,14 @@ def emit_solve_egm_subroutine(asm: Arm64Asm) -> None:
     asm.lsr_imm(2, 19, 1)
     asm.label("_egm_ap_i")
     asm.ldr_q_post(0, 0, 16)  # a
-    asm.ldr_q_post(1, 1, 16)  # c
-    asm.orr_v16b(2, 27, 27)  # wz
-    asm.fmla_2d(2, 0, 24)  # (1+r)*a + wz
-    asm.fsub_2d(2, 2, 1)  # - c
-    asm.fmaxnm_2d(2, 2, 25)  # max(a_min, ...)
-    asm.fminnm_2d(2, 2, 26)  # min(a_max, ...)
+    asm.ldr_q(1, 1, 0)  # c
+    asm.orr_v16b(4, 27, 27)  # wz
+    asm.fmla_2d(4, 0, 24)  # v4 = cash = (1+r)*a + wz
+    asm.fsub_2d(2, 4, 1)  # cash - c
+    asm.fmax_2d(2, 2, 25)  # max(a_min, ...) (NaN-propagating)
+    asm.fmin_2d(2, 2, 26)  # min(a_max, ...) -> ap
+    asm.fsub_2d(1, 4, 2)  # reconciled c = cash - ap (exact household budget identity!)
+    asm.str_q_post(1, 1, 16)
     asm.str_q_post(2, 3, 16)
     asm.subs_imm(2, 2, 1)
     asm.b_cond("ne", "_egm_ap_i")
@@ -912,8 +979,8 @@ def emit_solve_young_dist_subroutine(asm: Arm64Asm) -> None:
     asm.fsub_d(3, 0, 1)  # ap - a[p]
     asm.fsub_d(2, 2, 1)  # a[p + 1] - a[p]
     asm.fdiv_d(3, 3, 2)  # w_hi
-    asm.fmaxnm_d(3, 3, 9)  # clamp >= 0
-    asm.fminnm_d(3, 3, 10)  # clamp <= 1
+    asm.fmax_d(3, 3, 9)  # clamp >= 0 (NaN-propagating)
+    asm.fmin_d(3, 3, 10)  # clamp <= 1 (NaN-propagating)
     asm.str_w_reg_lsl2(1, 24, 0)
     asm.str_d_reg_lsl3(3, 25, 0)
 
@@ -1096,10 +1163,10 @@ def emit_solve_young_dist_subroutine(asm: Arm64Asm) -> None:
     asm.fabs_2d(1, 1)
     asm.fabs_2d(2, 2)
     asm.fabs_2d(3, 3)
-    asm.fmaxnm_2d(22, 22, 0)
-    asm.fmaxnm_2d(23, 23, 1)
-    asm.fmaxnm_2d(22, 22, 2)
-    asm.fmaxnm_2d(23, 23, 3)
+    asm.fmax_2d(22, 22, 0)
+    asm.fmax_2d(23, 23, 1)
+    asm.fmax_2d(22, 22, 2)
+    asm.fmax_2d(23, 23, 3)
 
     asm.ldp_q(16, 17, 3, 0)
     asm.ldp_q(18, 19, 3, 32)
@@ -1111,10 +1178,10 @@ def emit_solve_young_dist_subroutine(asm: Arm64Asm) -> None:
     asm.fabs_2d(5, 5)
     asm.fabs_2d(6, 6)
     asm.fabs_2d(7, 7)
-    asm.fmaxnm_2d(22, 22, 4)
-    asm.fmaxnm_2d(23, 23, 5)
-    asm.fmaxnm_2d(22, 22, 6)
-    asm.fmaxnm_2d(23, 23, 7)
+    asm.fmax_2d(22, 22, 4)
+    asm.fmax_2d(23, 23, 5)
+    asm.fmax_2d(22, 22, 6)
+    asm.fmax_2d(23, 23, 7)
 
     asm.add_imm(0, 0, 64)
     asm.add_imm(1, 1, 64)
@@ -1161,8 +1228,8 @@ def emit_solve_young_dist_subroutine(asm: Arm64Asm) -> None:
     asm.fsub_2d(4, 4, 17)
     asm.fabs_2d(0, 0)
     asm.fabs_2d(4, 4)
-    asm.fmaxnm_2d(22, 22, 0)
-    asm.fmaxnm_2d(23, 23, 4)
+    asm.fmax_2d(22, 22, 0)
+    asm.fmax_2d(23, 23, 4)
     asm.add_imm(8, 8, 16)
     asm.cmp(8, 21)
     asm.b_cond("lo", "_yd_mk2_tail")
@@ -1223,10 +1290,10 @@ def emit_solve_young_dist_subroutine(asm: Arm64Asm) -> None:
     asm.fabs_2d(1, 1)
     asm.fabs_2d(2, 2)
     asm.fabs_2d(3, 3)
-    asm.fmaxnm_2d(22, 22, 0)
-    asm.fmaxnm_2d(23, 23, 1)
-    asm.fmaxnm_2d(22, 22, 2)
-    asm.fmaxnm_2d(23, 23, 3)
+    asm.fmax_2d(22, 22, 0)
+    asm.fmax_2d(23, 23, 1)
+    asm.fmax_2d(22, 22, 2)
+    asm.fmax_2d(23, 23, 3)
     asm.add_imm(0, 0, 64)
     asm.add_imm(2, 2, 64)
     asm.add_imm(8, 8, 64)
@@ -1259,29 +1326,41 @@ def emit_solve_young_dist_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_q_post(16, 2, 16)
     asm.fsub_2d(0, 0, 16)
     asm.fabs_2d(0, 0)
-    asm.fmaxnm_2d(22, 22, 0)
+    asm.fmax_2d(22, 22, 0)
     asm.add_imm(8, 8, 16)
     asm.cmp(8, 21)
     asm.b_cond("lo", "_yd_mk1_tail")
 
     asm.label("_yd_mk_all_done")
-    # O(1) swap D_ptr <-> D_new_ptr and check fused sup-norm
+    # O(1) swap D_ptr <-> D_new_ptr and check fused NaN-propagating sup-norm
     asm.ldr(0, S, ST_D_PTR)
     asm.ldr(1, S, ST_DNEW_PTR)
     asm.str(1, S, ST_D_PTR)
     asm.str(0, S, ST_DNEW_PTR)
 
-    asm.fmaxnm_2d(22, 22, 23)
+    asm.fmax_2d(22, 22, 23)
     asm.fmaxp_d(0, 22)
-    asm.fcmp_d(0, 8)  # compare against tol_dist
-    asm.b_cond("lt", "_yd_converged")
+    asm.bl("_assert_finite_d0")  # exit(6) immediately if NaN or +/-Inf!
+    asm.fcmp_d(0, 8)  # compare finite diff against tol_dist
+    asm.b_cond("mi", "_yd_converged")
     asm.ldr(3, S, ST_MAX_DIST)
     asm.cmp(26, 3)
     asm.b_cond("lo", "_yd_iter_loop")
 
-    asm.label("_yd_converged")
+    # Iteration cap hit without convergence: record flag + increment counter
+    asm.movz(3, 0)
+    asm.str(3, S, ST_DIST_CONV)
+    asm.ldr(3, S, ST_NONCONV_EVALS)
+    asm.add_imm(3, 3, 1)
+    asm.str(3, S, ST_NONCONV_EVALS)
+    asm.b("_yd_norm_stage")
 
-    # ---- Step 4: Normalize D by sum(D) in NEON 2D ----
+    asm.label("_yd_converged")
+    asm.movz(3, 1)
+    asm.str(3, S, ST_DIST_CONV)
+
+    asm.label("_yd_norm_stage")
+    # ---- Step 4: Normalize D by sum(D) in NEON 2D (assert finite & > 0) ----
     asm.ldr(0, S, ST_D_PTR)
     asm.mul(2, 19, 20)
     asm.lsr_imm(2, 2, 1)
@@ -1292,6 +1371,11 @@ def emit_solve_young_dist_subroutine(asm: Arm64Asm) -> None:
     asm.subs_imm(2, 2, 1)
     asm.b_cond("ne", "_yd_sum_loop")
     asm.faddp_d(0, 3)  # d0 = sum(D)
+    asm.bl("_assert_finite_d0")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("gt", "_yd_sum_pos")
+    emit_exit(asm, 6)
+    asm.label("_yd_sum_pos")
     asm.fdiv_d(0, 10, 0)  # d0 = 1.0 / sum(D)
     asm.dup_2d_elem0(3, 0)
 
@@ -1391,6 +1475,7 @@ def emit_eval_excess_subroutine(asm: Arm64Asm) -> None:
     asm.str_d(0, S, ST_CUR_A)
     asm.ldr_d(1, S, ST_CUR_K)
     asm.fsub_d(0, 0, 1)  # E(r) = A - K
+    asm.bl("_assert_finite_d0")  # exit(6) if A, K, or E(r) is NaN/Inf!
     asm.str_d(0, S, ST_CUR_EX)
 
     asm.ldp_post(19, 20, SP, 16)
@@ -1422,17 +1507,48 @@ def emit_brent_ge_subroutine(asm: Arm64Asm) -> None:
     asm.sub_imm(SP, SP, 96)
 
     # Evaluate endpoints a = r_lo, b = r_hi
+    asm.movz(0, 0)
+    asm.str(0, S, ST_GE_CONV)
+
     asm.ldr_d(0, S, ST_RLO)
     asm.str_d(0, SP, B_A)
     asm.bl("_eval_excess")
     asm.str_d(0, SP, B_FA)
 
+    # If fa == 0.0, exact root at a
+    asm.fcmp_d_zero(0)
+    asm.b_cond("ne", "_br_eval_hi")
+    asm.ldr_d(1, SP, B_A)
+    asm.str_d(1, SP, B_B)
+    asm.str_d(0, SP, B_FB)
+    asm.movz(0, 1)
+    asm.str(0, S, ST_GE_CONV)
+    asm.b("_br_done")
+
+    asm.label("_br_eval_hi")
     asm.ldr_d(0, S, ST_RHI)
     asm.str_d(0, SP, B_B)
     asm.str_d(0, SP, B_C)
     asm.bl("_eval_excess")
     asm.str_d(0, SP, B_FB)
     asm.str_d(0, SP, B_FC)
+
+    # If fb == 0.0, exact root at b
+    asm.fcmp_d_zero(0)
+    asm.b_cond("ne", "_br_chk_bracket")
+    asm.movz(0, 1)
+    asm.str(0, S, ST_GE_CONV)
+    asm.b("_br_done")
+
+    # Validate initial bracket sign: fa and fb (both finite & nonzero) MUST have opposite signs!
+    asm.label("_br_chk_bracket")
+    asm.ldr_d(1, SP, B_FA)
+    asm.fmov_x_d(0, 0)
+    asm.fmov_x_d(1, 1)
+    asm.eor_reg(0, 0, 1)
+    asm.tbnz(0, 63, "_br_bracket_ok")
+    emit_exit(asm, 7)  # Invalid Brent bracket (fa and fb share the same sign)
+    asm.label("_br_bracket_ok")
 
     # d = e = b - a
     asm.ldr_d(0, SP, B_B)
@@ -1500,10 +1616,10 @@ def emit_brent_ge_subroutine(asm: Arm64Asm) -> None:
 
     asm.fabs_d(6, 5)  # |xm|
     asm.fcmp_d(6, 4)
-    asm.b_cond("le", "_br_done")
+    asm.b_cond("le", "_br_converged")
     asm.ldr_d(0, SP, B_FB)
     asm.fcmp_d_zero(0)
-    asm.b_cond("eq", "_br_done")
+    asm.b_cond("eq", "_br_converged")
 
     # 4. Try inverse quadratic interpolation / secant if |e| >= tol1 and |fa| > |fb|
     asm.ldr_d(0, SP, B_E)
@@ -1576,7 +1692,7 @@ def emit_brent_ge_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d(2, SP, B_E)
     asm.fmul_d(2, 2, 16)
     asm.fabs_d(2, 2)  # min2
-    asm.fminnm_d(0, 0, 2)  # min(min1, min2)
+    asm.fmin_d(0, 0, 2)  # min(min1, min2) (NaN-propagating)
 
     asm.fadd_d(1, 7, 7)  # 2*p
     asm.fcmp_d(1, 0)
@@ -1620,13 +1736,32 @@ def emit_brent_ge_subroutine(asm: Arm64Asm) -> None:
     asm.str_d(0, SP, B_FB)
     asm.b("_br_loop")
 
+    asm.label("_br_converged")
+    asm.movz(0, 1)
+    asm.str(0, S, ST_GE_CONV)
+
     asm.label("_br_done")
+    # Require Brent convergence
+    asm.ldr(0, S, ST_GE_CONV)
+    asm.cbnz(0, "_br_ge_conv_ok")
+    emit_exit(asm, 8)
+    asm.label("_br_ge_conv_ok")
+
     # Ensure State holds exact evaluation at final b
     asm.ldr_d(0, SP, B_B)
     asm.ldr_d(1, S, ST_CUR_R)
     asm.fcmp_d(0, 1)
-    asm.b_cond("eq", "_br_ret")
+    asm.b_cond("eq", "_br_chk_inner_conv")
     asm.bl("_eval_excess")
+
+    # Require final equilibrium EGM and Young distribution convergence
+    asm.label("_br_chk_inner_conv")
+    asm.ldr(0, S, ST_EGM_CONV)
+    asm.cbz(0, "_br_inner_fail")
+    asm.ldr(0, S, ST_DIST_CONV)
+    asm.cbnz(0, "_br_ret")
+    asm.label("_br_inner_fail")
+    emit_exit(asm, 8)
 
     asm.label("_br_ret")
     asm.add_imm(SP, SP, 96)
@@ -1737,9 +1872,30 @@ def emit_compute_stats_subroutine(asm: Arm64Asm) -> None:
     asm.str_d(13, 23, 88)  # slot 11: top10
     asm.str_d(14, 23, 96)  # slot 12: top1
 
-    # Borrowing-constrained fraction = marg[0]
+    # Mass at lowest asset grid node P(a == a_min) = marg[0]
     asm.ldr_d(15, 0, 0)
-    asm.str_d(15, 23, 104)  # slot 13: constr
+    asm.str_d(15, 23, 112)  # slot 14: mass_amin
+
+    # True binding borrowing-constrained share P(a' <= a_min + 1e-12) = sum_{ap <= a_min+1e-12} D (NEON 2D)
+    asm.ldr(0, S, ST_D_PTR)
+    asm.ldr(1, S, ST_AP_PTR)
+    asm.ldr_d(15, S, ST_AMIN)
+    asm.ldr_d_lit(16, "k_constr_eps")
+    asm.fadd_d(15, 15, 16)  # a_min + 1e-12 (immune to 1-ULP rounding on negative a_min)
+    asm.dup_2d_elem0(15, 15)  # v15 = (a_min + 1e-12, a_min + 1e-12)
+    asm.mul(2, 19, 20)
+    asm.lsr_imm(2, 2, 1)
+    asm.eor_v16b(5, 5, 5)
+    asm.label("_st_constr_loop")
+    asm.ldr_q_post(0, 0, 16)  # D
+    asm.ldr_q_post(1, 1, 16)  # ap
+    asm.fcmge_2d(4, 15, 1)  # mask: all-1s where (a_min + 1e-12) >= ap
+    asm.and_v16b(4, 4, 0)  # D where binding, else 0.0
+    asm.fadd_2d(5, 5, 4)
+    asm.subs_imm(2, 2, 1)
+    asm.b_cond("ne", "_st_constr_loop")
+    asm.faddp_d(0, 5)
+    asm.str_d(0, 23, 104)  # slot 13: constr = P(a' == a_min)
 
     # 3. Aggregate consumption C* = sum_{j, i} D[j, i] * c[j, i] in NEON 2D FMLA
     asm.ldr(0, S, ST_D_PTR)
@@ -1760,9 +1916,7 @@ def emit_compute_stats_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d(0, S, ST_CUR_K)
     asm.ldr_d(1, S, ST_ALPHA)
     asm.bl("_pow_f64")  # K^alpha
-    asm.fmov_d(18, 0)  # save K^alpha in d18? Wait: use stack or reload via L=1 fast path
-    # Save K^alpha in result slot temporarily
-    asm.str_d(0, 23, 64)
+    asm.str_d(0, 23, 64)  # spill K^alpha to slot 8 across second _pow_f64 call
     asm.ldr_d(0, S, ST_LAGG)
     asm.ldr_d_lit(1, "k_one")
     asm.ldr_d(2, S, ST_ALPHA)
@@ -1816,7 +1970,7 @@ def emit_compute_stats_subroutine(asm: Arm64Asm) -> None:
     asm.cmp(4, 20)
     asm.b_cond("lo", "_st_mpc_j")
 
-    asm.str_d(11, 23, 112)  # slot 14: mean_mpc
+    asm.str_d(11, 23, 120)  # slot 15: mean_mpc
 
     # 6. Populate remaining result record slots
     asm.ldr(0, S, ST_ECON_IDX)
@@ -1836,11 +1990,13 @@ def emit_compute_stats_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d(0, S, ST_CUR_EX)
     asm.str_d(0, 23, 56)  # slot 7: excess
     asm.ldr(0, S, ST_GE_EVALS)
-    asm.str(0, 23, 120)  # slot 15: ge_iters (u64)
+    asm.str(0, 23, 128)  # slot 16: ge_iters (u64)
     asm.ldr(0, S, ST_EGM_ITERS)
-    asm.str(0, 23, 128)  # slot 16: egm_iters (u64)
+    asm.str(0, 23, 136)  # slot 17: egm_iters (u64)
     asm.ldr(0, S, ST_DIST_ITERS)
-    asm.str(0, 23, 136)  # slot 17: dist_iters (u64)
+    asm.str(0, 23, 144)  # slot 18: dist_iters (u64)
+    asm.ldr(0, S, ST_NONCONV_EVALS)
+    asm.str(0, 23, 152)  # slot 19: inter_nonconv (u64)
 
     asm.ldp_post(23, 24, SP, 16)
     asm.ldp_post(21, 22, SP, 16)
@@ -1872,6 +2028,14 @@ def emit_memcpy_neons_subroutine(asm: Arm64Asm) -> None:
     asm.ret()
 
 
+def _emit_chk_finite(asm: Arm64Asm, dreg: int, fail_lbl: str) -> None:
+    """Jump to fail_lbl if scalar FP64 register dreg is NaN or +/-Inf (clobbers x16)."""
+    asm.fmov_x_d(16, dreg)
+    asm.ubfx(16, 16, 52, 11)
+    asm.cmp_imm(16, 0x7FF)
+    asm.b_cond("eq", fail_lbl)
+
+
 def emit_main(asm: Arm64Asm) -> None:
     """Entry point _start (LC_MAIN: x0 = argc, x1 = argv). Zero mov x*, sp in prologue!"""
     asm.label("_start")
@@ -1885,38 +2049,223 @@ def emit_main(asm: Arm64Asm) -> None:
     emit_exit(asm, 1)
     asm.label("_args_ok")
 
-    # Open & mmap input file argv[1] (min size = 96 bytes)
+    # Open & mmap input file argv[1] (min size = 96 bytes); returns x0 = in_ptr, x1 = file_size
     asm.ldr(0, 20, 8)  # argv[1]
     asm.movz(1, 96)
     asm.bl("_open_mmap_ro")
     asm.mov(21, 0)  # x21 = in_ptr
+    asm.mov(27, 1)  # x27 = file_size
 
     # Verify magic == EGMSIL01
     asm.ldr(2, 21, 0)
     asm.mov_imm64(3, MAGIC)
     asm.cmp(2, 3)
-    asm.b_cond("eq", "_magic_ok")
-    emit_exit(asm, 2)
-    asm.label("_magic_ok")
+    asm.b_cond("ne", "_bad_input")
 
-    # Read header dimensions
+    # Read & validate header dimensions: n_econ >= 1, n_a >= 4 even, n_z >= 2, max_iters >= 1
     asm.ldr(22, 21, 8)  # n_econ
     asm.ldr(23, 21, 16)  # n_a
     asm.ldr(24, 21, 24)  # n_z
 
-    # Compute arena size = 4096 + 16 * grid_bytes + n_econ * RES_STRIDE + 65536 (rounded to 16 KiB)
-    asm.mul(25, 23, 24)  # n_a * n_z
-    asm.lsl_imm(25, 25, 3)  # grid_bytes = n_a * n_z * 8
-    asm.lsl_imm(1, 25, 4)  # 16 * grid_bytes
-    asm.movz(2, RES_STRIDE)
-    asm.madd(1, 22, 2, 1)
-    asm.mov_imm64(2, 65536 + 16383)
-    asm.add(1, 1, 2)
-    asm.lsr_imm(1, 1, 14)
-    asm.lsl_imm(1, 1, 14)  # page-aligned size in x1
+    asm.cbz(22, "_bad_input")
+    asm.mov_imm64(3, 1_000_000)
+    asm.cmp(22, 3)
+    asm.b_cond("hi", "_bad_input")
 
-    # Allocate anonymous RW arena -> x28 (S)
+    asm.cmp_imm(23, 4)
+    asm.b_cond("lo", "_bad_input")
+    asm.tbnz(23, 0, "_bad_input")  # require n_a even for 128-bit NEON 2D
+    asm.cmp(23, 3)
+    asm.b_cond("hi", "_bad_input")
+
+    asm.cmp_imm(24, 2)
+    asm.b_cond("lo", "_bad_input")
+    asm.mov_imm64(3, 65_536)
+    asm.cmp(24, 3)
+    asm.b_cond("hi", "_bad_input")
+
+    # max_egm, max_dist, max_ge must all be >= 1
+    for hdr_off in (32, 40, 48):
+        asm.ldr(0, 21, hdr_off)
+        asm.cbz(0, "_bad_input")
+
+    # Tolerances at +64, +72, +80 must all be finite and > 0.0
+    for tol_off in (64, 72, 80):
+        asm.ldr_d(0, 21, tol_off)
+        _emit_chk_finite(asm, 0, "_bad_input")
+        asm.fcmp_d_zero(0)
+        asm.b_cond("le", "_bad_input")
+
+    # Overflow-checked exact payload size check:
+    # expected = 96 + (2*n_z + n_z*n_z)*8 + n_econ * (96 + n_a*8)
+    asm.umulh(1, 24, 24)
+    asm.cbnz(1, "_bad_input")
+    asm.mul(0, 24, 24)  # n_z * n_z
+    asm.lsl_imm(1, 24, 1)  # 2 * n_z
+    asm.adds(0, 0, 1)
+    asm.b_cond("cs", "_bad_input")
+    asm.movz(2, 8)
+    asm.umulh(1, 0, 2)
+    asm.cbnz(1, "_bad_input")
+    asm.mul(0, 0, 2)  # (n_z^2 + 2*n_z) * 8
+    asm.movz(2, 96)
+    asm.adds(0, 0, 2)
+    asm.b_cond("cs", "_bad_input")  # 96 + markov_bytes
+    asm.lsl_imm(3, 23, 3)  # n_a * 8
+    asm.add_imm(3, 3, 96)  # 96 + n_a * 8
+    asm.umulh(1, 22, 3)
+    asm.cbnz(1, "_bad_input")
+    asm.mul(3, 22, 3)  # n_econ * (96 + n_a * 8)
+    asm.adds(0, 0, 3)
+    asm.b_cond("cs", "_bad_input")  # exact expected byte length
+    asm.cmp(27, 0)
+    asm.b_cond("ne", "_bad_input")
+
+    # Validate shared Markov arrays (z_grid > 0, pi_stat >= 0, P >= 0; all finite)
+    asm.add_imm(8, 21, 96)  # x8 = z_grid
+    asm.mov(9, 24)
+    asm.label("_val_z_loop")
+    asm.ldr_d_post(0, 8, 8)
+    _emit_chk_finite(asm, 0, "_bad_input")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("le", "_bad_input")
+    asm.subs_imm(9, 9, 1)
+    asm.b_cond("ne", "_val_z_loop")
+
+    # pi_stat[n_z] and P[n_z * n_z] are contiguous right after z_grid: all finite & >= 0
+    asm.mul(9, 24, 24)
+    asm.add(9, 9, 24)  # n_z + n_z^2
+    asm.label("_val_piP_loop")
+    asm.ldr_d_post(0, 8, 8)
+    _emit_chk_finite(asm, 0, "_bad_input")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("lt", "_bad_input")
+    asm.subs_imm(9, 9, 1)
+    asm.b_cond("ne", "_val_piP_loop")
+
+    # Validate all per-economy parameters & strictly increasing a_grid BEFORE allocation/timing
+    # x8 now points to econ[0]
+    asm.ldr_d_lit(10, "k_one")
+    asm.movz(9, 0)
+    asm.label("_val_econ_loop")
+    # Check 9 parameters finite: beta, gamma, alpha, delta, a_min, a_max, r_lo, r_hi, L_agg
+    for k in range(9):
+        asm.ldr_d(k, 8, k * 8)
+        _emit_chk_finite(asm, k, "_bad_input")
+    # 0 < beta < 1
+    asm.fcmp_d_zero(0)
+    asm.b_cond("le", "_bad_input")
+    asm.fcmp_d(0, 10)
+    asm.b_cond("ge", "_bad_input")
+    # gamma > 0
+    asm.fcmp_d_zero(1)
+    asm.b_cond("le", "_bad_input")
+    # 0 < alpha < 1
+    asm.fcmp_d_zero(2)
+    asm.b_cond("le", "_bad_input")
+    asm.fcmp_d(2, 10)
+    asm.b_cond("ge", "_bad_input")
+    # delta >= 0
+    asm.fcmp_d_zero(3)
+    asm.b_cond("lt", "_bad_input")
+    # a_max > a_min
+    asm.fcmp_d(5, 4)
+    asm.b_cond("le", "_bad_input")
+    # r_lo < r_hi and r_lo + delta > 0
+    asm.fcmp_d(7, 6)
+    asm.b_cond("le", "_bad_input")
+    asm.fadd_d(11, 6, 3)
+    _emit_chk_finite(asm, 11, "_bad_input")
+    asm.fcmp_d_zero(11)
+    asm.b_cond("le", "_bad_input")
+    # L_agg > 0
+    asm.fcmp_d_zero(8)
+    asm.b_cond("le", "_bad_input")
+
+    # Validate a_grid[0..n_a-1]: finite, a_grid[0] == a_min, strictly increasing, a_grid[-1] == a_max
+    asm.add_imm(10, 8, 96)  # x10 = a_grid
+    asm.ldr_d_post(11, 10, 8)  # d11 = prev = a_grid[0]
+    _emit_chk_finite(asm, 11, "_bad_input")
+    asm.fcmp_d(11, 4)  # a_grid[0] == a_min
+    asm.b_cond("ne", "_bad_input")
+    asm.sub_imm(11, 23, 1)  # n_a - 1 remaining elements
+    asm.label("_val_agrid_loop")
+    asm.ldr_d_post(12, 10, 8)  # d12 = curr
+    _emit_chk_finite(asm, 12, "_bad_input")
+    asm.fcmp_d(12, 11)  # curr > prev
+    asm.b_cond("le", "_bad_input")
+    asm.fmov_d(11, 12)
+    asm.subs_imm(11, 11, 1)
+    asm.b_cond("ne", "_val_agrid_loop")
+    asm.fcmp_d(11, 5)  # a_grid[n_a - 1] == a_max
+    asm.b_cond("ne", "_bad_input")
+
+    asm.mov(8, 10)  # x8 advances to next economy record
+    asm.add_imm(9, 9, 1)
+    asm.cmp(9, 22)
+    asm.b_cond("lo", "_val_econ_loop")
+
+    # Overflow-checked EXACT arena size accounting for quadratic n_z^2 PT storage:
+    # 1024 + align16(n_z^2*8) + 13*grid_bytes + align16(grid_bytes/2) + 3*row_bytes + n_econ*RES_STRIDE
+    asm.umulh(1, 23, 24)
+    asm.cbnz(1, "_bad_input")
+    asm.mul(25, 23, 24)  # n_a * n_z
+    asm.movz(2, 8)
+    asm.umulh(1, 25, 2)
+    asm.cbnz(1, "_bad_input")
+    asm.mul(25, 25, 2)  # x25 = grid_bytes = n_a * n_z * 8
+
+    asm.movz(1, 1024)  # header
+    # + align16(n_z * n_z * 8)
+    asm.mul(2, 24, 24)
+    asm.lsl_imm(2, 2, 3)
+    asm.add_imm(2, 2, 15)
+    asm.lsr_imm(2, 2, 4)
+    asm.lsl_imm(2, 2, 4)
+    asm.adds(1, 1, 2)
+    asm.b_cond("cs", "_bad_input")
+    # + 13 * grid_bytes
+    asm.movz(3, 13)
+    asm.umulh(4, 25, 3)
+    asm.cbnz(4, "_bad_input")
+    asm.mul(2, 25, 3)
+    asm.adds(1, 1, 2)
+    asm.b_cond("cs", "_bad_input")
+    # + align16(grid_bytes // 2)
+    asm.lsr_imm(2, 25, 1)
+    asm.add_imm(2, 2, 15)
+    asm.lsr_imm(2, 2, 4)
+    asm.lsl_imm(2, 2, 4)
+    asm.adds(1, 1, 2)
+    asm.b_cond("cs", "_bad_input")
+    # + 3 * row_bytes
+    asm.lsl_imm(2, 23, 3)
+    asm.movz(3, 3)
+    asm.mul(2, 2, 3)
+    asm.adds(1, 1, 2)
+    asm.b_cond("cs", "_bad_input")
+    # + n_econ * RES_STRIDE
+    asm.movz(3, RES_STRIDE)
+    asm.umulh(4, 22, 3)
+    asm.cbnz(4, "_bad_input")
+    asm.mul(2, 22, 3)
+    asm.adds(1, 1, 2)
+    asm.b_cond("cs", "_bad_input")
+    # Round up to 16 KiB page boundary
+    asm.mov_imm64(2, 16383)
+    asm.adds(1, 1, 2)
+    asm.b_cond("cs", "_bad_input")
+    asm.lsr_imm(1, 1, 14)
+    asm.lsl_imm(1, 1, 14)  # page-aligned exact arena size in x1
+
+    # Allocate anonymous RW arena -> x28 (S); exits 3 on mmap error
     emit_mmap_anon(asm, 1, S)
+    asm.b("_arena_ready")
+
+    asm.label("_bad_input")
+    emit_exit(asm, 2)
+
+    asm.label("_arena_ready")
 
     # Populate State header fields
     asm.str(21, S, ST_IN_PTR)
@@ -2092,6 +2441,7 @@ def emit_main(asm: Arm64Asm) -> None:
     asm.str(0, S, ST_GE_EVALS)
     asm.str(0, S, ST_EGM_ITERS)
     asm.str(0, S, ST_DIST_ITERS)
+    asm.str(0, S, ST_NONCONV_EVALS)
 
     # Solve full Aiyagari GE via safeguarded Brent
     asm.bl("_brent_ge")
@@ -2158,7 +2508,8 @@ def emit_main(asm: Arm64Asm) -> None:
         ("_s_top10", b" top10=", 88),
         ("_s_top1", b" top1=", 96),
         ("_s_constr", b" constr=", 104),
-        ("_s_mpc", b" mean_mpc=", 112),
+        ("_s_mass_amin", b" mass_amin=", 112),
+        ("_s_mpc", b" mean_mpc=", 120),
     ]
     for lbl, txt, off in f64_fields:
         _emit_lit_write(asm, lbl, txt)
@@ -2166,9 +2517,10 @@ def emit_main(asm: Arm64Asm) -> None:
         asm.bl("_print_f64_17")
 
     u64_fields = [
-        ("_s_geit", b" ge_iters=", 120),
-        ("_s_egmit", b" egm_iters=", 128),
-        ("_s_distit", b" dist_iters=", 136),
+        ("_s_geit", b" ge_iters=", 128),
+        ("_s_egmit", b" egm_iters=", 136),
+        ("_s_distit", b" dist_iters=", 144),
+        ("_s_nonconv", b" inter_nonconv=", 152),
     ]
     for lbl, txt, off in u64_fields:
         _emit_lit_write(asm, lbl, txt)
@@ -2217,6 +2569,7 @@ def build() -> dict:
     asm = Arm64Asm()
     _add_rodata_constants(asm)
     emit_main(asm)
+    emit_assert_finite_d0_subroutine(asm)
     emit_pow_2d_subroutine(asm)
     emit_pow_f64_subroutine(asm)
     emit_solve_egm_subroutine(asm)

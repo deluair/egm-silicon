@@ -3,5 +3,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 baselines/c/egm_c
+baselines/c/egm_c_simd
 *.dSYM/
 .DS_Store

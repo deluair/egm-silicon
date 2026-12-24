@@ -4,8 +4,45 @@
   "disclaimer": "Explicitly labeled published theoretical macroeconomic calibration from Aiyagari (1994, QJE), Carroll (2006, Economics Letters), Young (2010, JEDC), and Rouwenhorst (1995). Contains NO mock empirical survey microdata and makes NO fabricated empirical claims.",
   "calibration": {
     "model": "Aiyagari (1994) Incomplete-Markets Heterogeneous-Agent General Equilibrium",
-    "preferences": "CRRA u(c) = (c^(1 - gamma) - 1) / (1 - gamma)",
+    "preferences": "CRRA u(c) = (c^(1 - gamma) - 1) / (1 - gamma) for gamma != 1; logarithmic limit u(c) = ln(c) for gamma = 1",
     "production": "Cobb-Douglas Y = K^alpha * L^(1 - alpha)",
+    "aiyagari_1994_table_ii_core": {
+      "beta": 0.96,
+      "alpha": 0.36,
+      "delta": 0.08,
+      "rho": 0.9,
+      "sigma_unconditional": 0.2,
+      "a_min": 0.0,
+      "published_gammas": [
+        1.0,
+        3.0,
+        5.0
+      ],
+      "published_discretization": "7-state Tauchen-type Markov approximation",
+      "published_r_star_pct": {
+        "gamma_1": 3.9305,
+        "gamma_3": 3.2903,
+        "gamma_5": 2.526
+      }
+    },
+    "repository_numerical_choices_and_extensions": {
+      "earnings_discretization": "Rouwenhorst (1995) 7-state exact AR(1) Markov chain (differs from Aiyagari 1994's 7-state Tauchen chain, shifting r* by +0.08 to +0.52 pp)",
+      "gamma_baseline": 2.0,
+      "gamma_extensions_added": [
+        1.5,
+        2.0
+      ],
+      "a_min_sweep_extension": [
+        0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0
+      ],
+      "asset_grid_type": "Double-exponential grid on [a_min, 120.0] concentrating points near a_min",
+      "a_max": 120.0,
+      "n_a": 400
+    },
     "beta": 0.96,
     "gamma_baseline": 2.0,
     "alpha": 0.36,
@@ -13,7 +50,6 @@
     "a_min_baseline": 0.0,
     "a_max": 120.0,
     "n_a": 400,
-    "asset_grid_type": "Carroll (2006) double-exponential grid",
     "n_z": 7,
     "earnings_process": {
       "discretization": "Rouwenhorst (1995) exact AR(1) Markov chain",
