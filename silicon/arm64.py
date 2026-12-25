@@ -823,6 +823,10 @@ class Arm64Asm:
         """FMUL Vd.2D, Vn.2D, Vm.2D"""
         self.emit(0x6E60DC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
+    def fmul_2d_elem0(self, vd: int, vn: int, vm: int) -> None:
+        """FMUL Vd.2D, Vn.2D, Vm.D[0] (2-wide FP64 multiply by scalar lane 0)."""
+        self.emit(0x4FC09000 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
     def fdiv_2d(self, vd: int, vn: int, vm: int) -> None:
         """FDIV Vd.2D, Vn.2D, Vm.2D"""
         self.emit(0x6E60FC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
@@ -830,6 +834,14 @@ class Arm64Asm:
     def fmla_2d(self, vd: int, vn: int, vm: int) -> None:
         """FMLA Vd.2D, Vn.2D, Vm.2D (2-wide FP64 SIMD fused multiply-accumulate)."""
         self.emit(0x4E60CC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmla_2d_elem0(self, vd: int, vn: int, vm: int) -> None:
+        """FMLA Vd.2D, Vn.2D, Vm.D[0] (2-wide FP64 FMA by scalar lane 0)."""
+        self.emit(0x4FC01000 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fabd_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FABD Vd.2D, Vn.2D, Vm.2D (IEEE-754 NaN-propagating 2-wide FP64 |Vn - Vm|)."""
+        self.emit(0x6EE0D400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def fsqrt_2d(self, vd: int, vn: int) -> None:
         """FSQRT Vd.2D, Vn.2D"""
